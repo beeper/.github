@@ -1,0 +1,121 @@
+name: govulncheck
+
+on:
+  workflow_call:
+    inputs:
+      work-dir:
+        description: Directory of the go.mod to scan, relative to the repository root.
+        type: string
+        default: .
+      go-package:
+        description: Packages to scan.
+        type: string
+        default: ./...
+      private-modules:
+        description: GOPRIVATE value. Its github.com entries are fetched with read-token.
+        type: string
+        default: ""
+    secrets:
+      read-token:
+        description: Read-only GitHub token for the private modules.
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  govulncheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: head
+          persist-credentials: false
+
+      - name: Configure access to private modules
+        if: inputs.private-modules != ''
+        env:
+          PRIVATE_MODULES: ${{ inputs.private-modules }}
+          READ_TOKEN: ${{ secrets.read-token }}
+        run: |
+          if [[ -z "$READ_TOKEN" ]]; then
+            echo "::error::read-token is not set, so private modules can't be fetched. Secrets aren't passed to pull requests from forks."
+            exit 1
+          fi
+          echo "GOPRIVATE=$PRIVATE_MODULES" >> "$GITHUB_ENV"
+          IFS=, read -ra modules <<< "$PRIVATE_MODULES"
+          for module in "${modules[@]}"; do
+            module="${module%\*}"
+            [[ "$module" == github.com/* ]] || continue
+            git config --global url."https://x-access-token:$READ_TOKEN@$module".insteadOf "https://$module"
+          done
+
+      - uses: golang/govulncheck-action@032d45514ae346b1db93c04b0c90b841c370344f # v1.1.0
+        with:
+          repo-checkout: false
+          go-version-input: ""
+          go-version-file: head/${{ inputs.work-dir }}/go.mod
+          cache-dependency-path: head/${{ inputs.work-dir }}/go.sum
+          work-dir: head/${{ inputs.work-dir }}
+          go-package: ${{ inputs.go-package }}
+          output-format: json
+          output-file: ${{ runner.temp }}/head.json
+
+      - uses: actions/checkout@v7
+        if: github.event_name == 'pull_request'
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+
+      - name: Scan the base branch
+        if: github.event_name == 'pull_request'
+        env:
+          WORK_DIR: base/${{ inputs.work-dir }}
+          GO_PACKAGE: ${{ inputs.go-package }}
+        run: govulncheck -C "$WORK_DIR" -format json "$GO_PACKAGE" > "$RUNNER_TEMP/base.json"
+
+      - name: Report reachable vulnerabilities
+        env:
+          IS_PR: ${{ github.event_name == 'pull_request' }}
+        run: |
+          called() {
+            jq -rs '
+              (map(select(.osv)) | map({key: .osv.id, value: .osv.summary}) | from_entries) as $summaries
+              | map(select(.finding.trace[0].function) | .finding) | unique_by(.osv) | .[]
+              | [.osv, .trace[0].module, (.trace[0].version // ""), (.fixed_version // "none"), ($summaries[.osv] // "" | gsub("\\|"; "\\|"))]
+              | @tsv' "$1"
+          }
+          if [[ "$IS_PR" == true ]]; then
+            jq -rs 'map(select(.finding.trace[0].function) | .finding.osv) | unique | .[]' "$RUNNER_TEMP/base.json" > "$RUNNER_TEMP/base-ids"
+          else
+            : > "$RUNNER_TEMP/base-ids"
+          fi
+          new=0
+          rows=""
+          while IFS=$'\t' read -r id module version fixed summary; do
+            status="on base"
+            if [[ "$IS_PR" == true ]] && ! grep -qxF "$id" "$RUNNER_TEMP/base-ids"; then
+              status="**new**"
+              new=$((new + 1))
+              echo "::error title=$id::$module $version: $summary (fixed in $fixed)"
+            fi
+            [[ "$IS_PR" == true ]] || status="-"
+            rows+="| [$id](https://pkg.go.dev/vuln/$id) | $module | $version | $fixed | $summary | $status |"$'\n'
+          done < <(called "$RUNNER_TEMP/head.json")
+          {
+            echo "## govulncheck"
+            if [[ -z "$rows" ]]; then
+              echo "No vulnerable code is called."
+            else
+              echo "| ID | Module | Version | Fixed in | Summary | Status |"
+              echo "|---|---|---|---|---|---|"
+              printf '%s' "$rows"
+              if [[ "$IS_PR" == true ]]; then
+                echo
+                echo "$new of these are new in this pull request. Only new ones fail the check."
+              fi
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          (( new == 0 ))

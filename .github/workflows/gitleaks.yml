@@ -1,0 +1,67 @@
+name: gitleaks
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  gitleaks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GITLEAKS_VERSION: 8.30.1
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install gitleaks
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/gitleaks.tar.gz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "$GITLEAKS_SHA256  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
+
+      - name: Scan new commits
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: |
+          if [[ "$EVENT" == pull_request ]]; then
+            range="$PR_BASE..$PR_HEAD"
+          elif [[ -n "$BEFORE" && ! "$BEFORE" =~ ^0+$ ]] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            range="$BEFORE..$SHA"
+          else
+            range="-1 $SHA"
+          fi
+          echo "Scanning git log $range"
+          status=0
+          "$RUNNER_TEMP/gitleaks" git --no-banner --redact --log-opts="$range" \
+            --report-format json --report-path "$RUNNER_TEMP/gitleaks.json" . || status=$?
+          {
+            echo "## gitleaks"
+            echo "Scanned \`git log $range\`."
+            if [[ -s "$RUNNER_TEMP/gitleaks.json" ]] && jq -e 'length > 0' "$RUNNER_TEMP/gitleaks.json" >/dev/null; then
+              echo
+              echo "| Rule | File | Line | Commit | Fingerprint |"
+              echo "|---|---|---|---|---|"
+              jq -r '.[] | "| \(.RuleID) | \(.File) | \(.StartLine) | \(.Commit[0:12]) | `\(.Fingerprint)` |"' "$RUNNER_TEMP/gitleaks.json"
+              echo
+              echo "Remove the secret from the branch history and rotate it. For a false positive, add its fingerprint to \`.gitleaksignore\`."
+            elif (( status == 0 )); then
+              echo "No secrets found."
+            else
+              echo "gitleaks failed before reporting, see the job log."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ -s "$RUNNER_TEMP/gitleaks.json" ]]; then
+            jq -r '.[] | "::error file=\(.File),line=\(.StartLine),title=gitleaks \(.RuleID)::Possible secret in commit \(.Commit[0:12])"' "$RUNNER_TEMP/gitleaks.json"
+          fi
+          exit "$status"
