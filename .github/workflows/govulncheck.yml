@@ -31,10 +31,14 @@ jobs:
   govulncheck:
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 45
+    env:
+      HEAD_DIR: ${{ inputs.work-dir == '.' && 'head' || format('head/{0}', inputs.work-dir) }}
+      BASE_DIR: ${{ inputs.work-dir == '.' && 'base' || format('base/{0}', inputs.work-dir) }}
     steps:
       - uses: actions/checkout@v7
         with:
           path: head
+          fetch-depth: 2
           persist-credentials: false
 
       - name: Configure access to private modules
@@ -44,7 +48,7 @@ jobs:
           READ_TOKEN: ${{ secrets.read-token }}
         run: |
           if [[ -z "$READ_TOKEN" ]]; then
-            echo "::error::read-token is not set, so private modules can't be fetched. Secrets aren't passed to pull requests from forks."
+            echo "::error::read-token is not set, so private modules can't be fetched. Pull requests from forks and Dependabot don't get repository secrets."
             exit 1
           fi
           echo "GOPRIVATE=$PRIVATE_MODULES" >> "$GITHUB_ENV"
@@ -59,63 +63,56 @@ jobs:
         with:
           repo-checkout: false
           go-version-input: ""
-          go-version-file: head/${{ inputs.work-dir }}/go.mod
-          cache-dependency-path: head/${{ inputs.work-dir }}/go.sum
-          work-dir: head/${{ inputs.work-dir }}
+          go-version-file: ${{ env.HEAD_DIR }}/go.mod
+          cache-dependency-path: ${{ env.HEAD_DIR }}/go.sum
+          work-dir: ${{ env.HEAD_DIR }}
           go-package: ${{ inputs.go-package }}
           output-format: json
           output-file: ${{ runner.temp }}/head.json
 
-      - uses: actions/checkout@v7
-        if: github.event_name == 'pull_request'
-        with:
-          ref: ${{ github.event.pull_request.base.sha }}
-          path: base
-          persist-credentials: false
-
       - name: Scan the base branch
         if: github.event_name == 'pull_request'
         env:
-          WORK_DIR: base/${{ inputs.work-dir }}
           GO_PACKAGE: ${{ inputs.go-package }}
-        run: govulncheck -C "$WORK_DIR" -format json "$GO_PACKAGE" > "$RUNNER_TEMP/base.json"
+        run: |
+          git -C head worktree add --detach "$GITHUB_WORKSPACE/base" HEAD^1
+          govulncheck -C "$BASE_DIR" -format json "$GO_PACKAGE" > "$RUNNER_TEMP/base.json"
 
       - name: Report reachable vulnerabilities
         env:
           IS_PR: ${{ github.event_name == 'pull_request' }}
         run: |
-          called() {
-            jq -rs '
-              (map(select(.osv)) | map({key: .osv.id, value: .osv.summary}) | from_entries) as $summaries
-              | map(select(.finding.trace[0].function) | .finding) | unique_by(.osv) | .[]
-              | [.osv, .trace[0].module, (.trace[0].version // ""), (.fixed_version // "none"), ($summaries[.osv] // "" | gsub("\\|"; "\\|"))]
-              | @tsv' "$1"
-          }
+          called='map(select(.finding.trace[0].function) | .finding)'
           if [[ "$IS_PR" == true ]]; then
-            jq -rs 'map(select(.finding.trace[0].function) | .finding.osv) | unique | .[]' "$RUNNER_TEMP/base.json" > "$RUNNER_TEMP/base-ids"
+            jq -s "$called | map(.osv) | unique" "$RUNNER_TEMP/base.json" > "$RUNNER_TEMP/base-ids.json"
           else
-            : > "$RUNNER_TEMP/base-ids"
+            echo null > "$RUNNER_TEMP/base-ids.json"
           fi
-          new=0
-          rows=""
-          while IFS=$'\t' read -r id module version fixed summary; do
-            status="on base"
-            if [[ "$IS_PR" == true ]] && ! grep -qxF "$id" "$RUNNER_TEMP/base-ids"; then
-              status="**new**"
-              new=$((new + 1))
-              echo "::error title=$id::$module $version: $summary (fixed in $fixed)"
-            fi
-            [[ "$IS_PR" == true ]] || status="-"
-            rows+="| [$id](https://pkg.go.dev/vuln/$id) | $module | $version | $fixed | $summary | $status |"$'\n'
-          done < <(called "$RUNNER_TEMP/head.json")
+          jq -s --slurpfile base "$RUNNER_TEMP/base-ids.json" "
+            (map(select(.osv)) | map({key: .osv.id, value: .osv.summary}) | from_entries) as \$summaries
+            | $called | unique_by(.osv)
+            | map({
+                id: .osv,
+                module: .trace[0].module,
+                version: (.trace[0].version // \"\"),
+                fixed: (.fixed_version // \"none\"),
+                summary: (\$summaries[.osv] // \"\"),
+                new: (\$base[0] != null and (.osv | IN(\$base[0][]) | not))
+              })" "$RUNNER_TEMP/head.json" > "$RUNNER_TEMP/findings.json"
+          jq -r '.[] | select(.new)
+            | "::error title=\(.id)::\("\(.module) \(.version): \(.summary) (fixed in \(.fixed))" | gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))"' \
+            "$RUNNER_TEMP/findings.json"
+          new=$(jq 'map(select(.new)) | length' "$RUNNER_TEMP/findings.json")
           {
             echo "## govulncheck"
-            if [[ -z "$rows" ]]; then
+            if jq -e 'length == 0' "$RUNNER_TEMP/findings.json" > /dev/null; then
               echo "No vulnerable code is called."
             else
               echo "| ID | Module | Version | Fixed in | Summary | Status |"
               echo "|---|---|---|---|---|---|"
-              printf '%s' "$rows"
+              jq -r --argjson pr "$IS_PR" 'def cell: tostring | gsub("[\r\n]"; " ") | gsub("\\|"; "\\|");
+                .[] | "| [\(.id)](https://pkg.go.dev/vuln/\(.id)) | \(.module | cell) | \(.version | cell) | \(.fixed | cell) | \(.summary | cell) | \(if $pr | not then "-" elif .new then "**new**" else "on base" end) |"' \
+                "$RUNNER_TEMP/findings.json"
               if [[ "$IS_PR" == true ]]; then
                 echo
                 echo "$new of these are new in this pull request. Only new ones fail the check."

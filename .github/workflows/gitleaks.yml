@@ -29,13 +29,11 @@ jobs:
       - name: Scan new commits
         env:
           EVENT: ${{ github.event_name }}
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
           BEFORE: ${{ github.event.before }}
           SHA: ${{ github.sha }}
         run: |
           if [[ "$EVENT" == pull_request ]]; then
-            range="$PR_BASE..$PR_HEAD"
+            range="$(git rev-parse HEAD^1)..$(git rev-parse HEAD^2)"
           elif [[ -n "$BEFORE" && ! "$BEFORE" =~ ^0+$ ]] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
             range="$BEFORE..$SHA"
           else
@@ -52,7 +50,8 @@ jobs:
               echo
               echo "| Rule | File | Line | Commit | Fingerprint |"
               echo "|---|---|---|---|---|"
-              jq -r '.[] | "| \(.RuleID) | \(.File) | \(.StartLine) | \(.Commit[0:12]) | `\(.Fingerprint)` |"' "$RUNNER_TEMP/gitleaks.json"
+              jq -r 'def cell: tostring | gsub("[\r\n]"; " ") | gsub("\\|"; "\\|");
+                .[] | "| \(.RuleID | cell) | \(.File | cell) | \(.StartLine) | \(.Commit[0:12]) | `\(.Fingerprint | cell)` |"' "$RUNNER_TEMP/gitleaks.json"
               echo
               echo "Remove the secret from the branch history and rotate it. For a false positive, add its fingerprint to \`.gitleaksignore\`."
             elif (( status == 0 )); then
@@ -62,6 +61,7 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
           if [[ -s "$RUNNER_TEMP/gitleaks.json" ]]; then
-            jq -r '.[] | "::error file=\(.File),line=\(.StartLine),title=gitleaks \(.RuleID)::Possible secret in commit \(.Commit[0:12])"' "$RUNNER_TEMP/gitleaks.json"
+            jq -r 'def prop: gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A") | gsub(":"; "%3A") | gsub(","; "%2C");
+              .[] | "::error file=\(.File | prop),line=\(.StartLine),title=gitleaks \(.RuleID | prop)::Possible secret in commit \(.Commit[0:12])"' "$RUNNER_TEMP/gitleaks.json"
           fi
           exit "$status"
