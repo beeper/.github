@@ -18,7 +18,7 @@ on:
       runs-on:
         description: Runner label. Scanning a large module can need more memory than ubuntu-latest has.
         type: string
-        default: ubuntu-latest
+        default: blacksmith-2vcpu-ubuntu-2404
     secrets:
       read-token:
         description: Read-only GitHub token for the private modules.
